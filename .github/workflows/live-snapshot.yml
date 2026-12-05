@@ -1,0 +1,97 @@
+name: live-snapshot
+
+on:
+  schedule:
+    - cron: "0 */5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: live-snapshot
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 285
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: 常驻监听实时快照请求
+        env:
+          LOOKI_API_KEY: ${{ secrets.LOOKI_API_KEY }}
+          LOOKI_REFRESH_TOKEN: ${{ secrets.LOOKI_REFRESH_TOKEN }}
+          SHARE_PASS: ${{ secrets.SHARE_PASS }}
+        run: |
+          set -e
+          git config user.name "looki-bot"
+          git config user.email "looki-bot@users.noreply.github.com"
+
+          push_retry () {
+            for i in 1 2 3 4 5; do
+              if git push; then return 0; fi
+              git pull --rebase --autostash origin main || true
+              sleep $((i * 3))
+            done
+            return 1
+          }
+
+          broadcast_stage () {
+            stage="$1"; pct="$2"; text="$3"
+            node build/share.mjs --out . --live-status fetching --live-request "$request" --live-stage "$stage" --live-pct "$pct" --live-text "$text"
+            git add -A -- m/live-status.json
+            if ! git diff --cached --quiet; then
+              git commit -m "live: progress $pct percent"
+              push_retry
+            fi
+          }
+
+          process_request () {
+            request="$1"
+            echo "收到实时快照请求 $request，广播共享抓取阶段"
+            broadcast_stage request 10 "正在发出抓取请求…"
+            broadcast_stage capture 30 "Looki 正在拍摄…"
+
+            echo "开始抓取实时快照 $request"
+            node build/share.mjs --out . --live-only || echo "实时快照执行失败，继续监听"
+            if [ -f m/live.json ]; then
+              broadcast_stage download 60 "正在取回照片…"
+              broadcast_stage decode 80 "正在解密图片…"
+              node build/share.mjs --out . --live-status ready --live-request "$request" --live-stage done --live-pct 100 --live-text "照片可以查看了"
+            else
+              node build/share.mjs --out . --live-status no_frame --live-request "$request"
+            fi
+            git add -A -- m/live-status.json m/live.json 'i/l*'
+            if ! git diff --cached --quiet; then
+              git commit -m "live: publish snapshot"
+              push_retry
+            fi
+          }
+
+          topic="looki-rf-$(printf 'looki-rf:%s' "$SHARE_PASS" | sha1sum | cut -c1-12)"
+          last_request=$(node -e 'try{const x=require("./m/live-status.json");process.stdout.write(String(x.request||""))}catch{}')
+          first_poll=true
+
+          # 一个工作流实例持续监听约 4 小时 45 分钟，避开 GitHub Actions 的 6 小时上限。
+          # 每 5 小时由 schedule 拉起下一实例，常态下点击到处理只需几秒轮询时间。
+          for cycle in $(seq 1 1710); do
+            if [ "$first_poll" = true ]; then
+              since=$(( $(date +%s) - 600 ))
+              first_poll=false
+            else
+              since=$(( $(date +%s) - 30 ))
+            fi
+            resp=$(curl -s --max-time 15 "https://ntfy.sh/$topic/json?poll=1&since=$since" || true)
+            request=$(printf '%s' "$resp" | sed -n 's/.*"message":"live \([^"\\]*\)".*/\1/p' | tail -1)
+            if [ -n "$request" ] && [ "$request" != "$last_request" ]; then
+              process_request "$request"
+              last_request="$request"
+            fi
+            sleep 10
+          done
